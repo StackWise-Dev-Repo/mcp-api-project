@@ -13,9 +13,10 @@ A layered TypeScript + Express 5 REST API with Zod validation, framework-agnosti
 │   ├── config/env.ts              # Zod-validated environment configuration
 │   ├── controllers/               # Thin HTTP handlers (req/res -> services)
 │   ├── database/db.json           # Original product seed dataset
-│   ├── middlewares/               # Auth, RBAC/scope, Zod validation, rate limiting, error handling
+│   ├── middlewares/               # Auth, MCP auth, RBAC/scope, Zod validation, rate limiting, error handling
+│   ├── mcp/                       # MCP server and tool registrations reusing services/
 │   ├── repositories/              # Data access (atomic JSON products, users, hashed refresh sessions)
-│   ├── routes/                    # Express route definitions (/api/health, /api/auth, /api/products)
+│   ├── routes/                    # Express route definitions (/api/health, /api/auth, /api/products, /mcp)
 │   ├── services/                  # Framework-agnostic business logic (reusable by MCP servers)
 │   ├── types/                     # TypeScript interfaces and Express request augmentations
 │   ├── utils/                     # AppError classes, crypto helpers, JWT helpers, asyncHandler
@@ -245,6 +246,151 @@ Deletes a product by its 14-digit `id`.
 - **Params:** `id` — 14-digit numeric string
 - **Response (`200 OK`):** `{ "message": "Product deleted", "data": { ...deletedProduct } }`
 - **Errors:** `400`, `401`, `403`, `404`
+
+---
+
+### MCP Server (`/mcp`)
+
+Streamable HTTP MCP endpoint (`POST /mcp`, plus standard Streamable HTTP handling) wired directly into [src/app.ts](src/app.ts) and powered by the same `productService` and `userRepository`.
+
+- **Authentication & Valid User Check:**
+  - Read/discovery requests (`initialize`, `tools/list`, `list_products`, `get_product`) work publicly.
+  - If an `Authorization: Bearer <accessToken>` header is provided on `/mcp`, [mcpAuthMiddleware](src/middlewares/mcp-auth.middleware.ts) verifies the JWT and confirms the user exists in `UserRepository` (`401` if invalid/expired or user does not exist).
+  - Before executing any modification tool (`create_product`, `update_product`, `delete_product`) or `whoami`, both `mcpAuthMiddleware` (`401`) and the tool handler (`assertAuthorizedUser`) enforce a valid authenticated user plus the required role and scopes.
+
+#### Registered MCP Tools
+
+| Tool | Auth Required | Role / Scope | Description |
+| :--- | :--- | :--- | :--- |
+| `list_products` | Public | — | Filter, search (`q`), sort, and paginate products |
+| `get_product` | Public | — | Fetch a single product by 14-digit `id` |
+| `whoami` | Bearer token | Valid user | Return authenticated user's `id`, `email`, `name`, `role`, `scopes` |
+| `create_product` | Bearer token | `admin` or `editor` · `products:write` | Create a new product (14-digit `id`, ISO `created_at`, unique `sku`) |
+| `update_product` | Bearer token | `admin` or `editor` · `products:write` | Partially update a product by `id` |
+| `delete_product` | Bearer token | `admin` · `products:delete` | Delete a product by `id` |
+
+#### Example MCP `curl` Requests
+
+```bash
+# List available MCP tools
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+# Call read tool (no auth required)
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_products","arguments":{"category":"Audio","limit":3}}}'
+
+# Call modification tool (requires valid user's Bearer accessToken from POST /api/auth/login)
+curl -s -X POST http://localhost:3000/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+      "name": "create_product",
+      "arguments": {
+        "sku": "SW-MCP-00001",
+        "title": "MCP Studio Desk Lamp",
+        "description": "Created securely through the /mcp endpoint.",
+        "vendor": "FormWork Studio",
+        "category": "Lighting",
+        "tags": ["mcp", "lamp"],
+        "price": 129,
+        "image_url": "https://images.unsplash.com/photo-1518455027359-f3f8164ba6bd?auto=format&fit=crop&w=800&q=80",
+        "stock_quantity": 10,
+        "weight_grams": 500
+      }
+    }
+  }'
+```
+
+---
+
+### Connecting Remote AI Clients (`https://<your-host>/mcp`)
+
+When exposing your local server via a public HTTPS URL (for example `https://clean-readers-smell.loca.lt`), your MCP endpoint is:
+
+```text
+https://clean-readers-smell.loca.lt/mcp
+```
+
+#### Important Notes for Tunneling & Authentication
+
+- **LocalTunnel (`*.loca.lt`) interstitial page:** LocalTunnel returns an HTML reminder page unless the client sends `bypass-tunnel-reminder: true`. Clients that support custom headers (**Warp**, **Gemini CLI**, **Claude Code**) can pass it directly; **ChatGPT** and **Claude.ai** web connectors do not send custom headers, so use **Cloudflare Tunnel** (`npx cloudflared tunnel --url http://localhost:3000`) or **ngrok** (`ngrok http 3000`) for web connectors.
+- **Bearer Token vs. OAuth 2.1:** Modification tools (`create_product`, `update_product`, `delete_product`) require a valid user's `Authorization: Bearer <accessToken>` from `POST /api/auth/login`.
+  - **Warp Terminal**, **Gemini CLI**, and **Claude Code** support custom `headers` (all 6 tools work).
+  - **ChatGPT** and **Claude.ai** web connectors support **No authentication** (public read tools `list_products` and `get_product` work) or **OAuth 2.1**.
+
+#### 1. Warp Terminal
+
+Add the snippet via **Warp → Settings → AI → MCP Servers → + Add** (or in `~/.warp/.mcp.json` / `.warp/.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "products-mcp": {
+      "url": "https://clean-readers-smell.loca.lt/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_ACCESS_TOKEN>",
+        "bypass-tunnel-reminder": "true"
+      }
+    }
+  }
+}
+```
+
+#### 2. Gemini CLI
+
+```bash
+gemini mcp add --transport http --scope user products-mcp https://clean-readers-smell.loca.lt/mcp \
+  --header "Authorization: Bearer <YOUR_ACCESS_TOKEN>" \
+  --header "bypass-tunnel-reminder: true"
+```
+
+Or in `~/.gemini/settings.json` (`.gemini/settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "products-mcp": {
+      "httpUrl": "https://clean-readers-smell.loca.lt/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_ACCESS_TOKEN>",
+        "bypass-tunnel-reminder": "true"
+      }
+    }
+  }
+}
+```
+
+Restart Gemini CLI and run `/mcp` to verify the tools load.
+
+#### 3. Claude (Claude.ai / Claude Desktop / Claude Code)
+
+- **Claude.ai / Claude Desktop (Remote Connector — use `cloudflared` or `ngrok`):**
+  1. Open **Settings / Customize → Connectors → Add custom connector (`+`)**.
+  2. Set **Name** to `Products API` and **Remote MCP server URL** to `https://<your-tunnel-url>/mcp`.
+  3. Click **Add** (read tools `list_products` and `get_product` work with no auth).
+- **Claude Code (CLI, supports custom headers):**
+  ```bash
+  claude mcp add --transport http products-mcp https://clean-readers-smell.loca.lt/mcp \
+    --header "Authorization: Bearer <YOUR_ACCESS_TOKEN>" \
+    --header "bypass-tunnel-reminder: true"
+  ```
+
+#### 4. ChatGPT (Web Custom Connector — use `cloudflared` or `ngrok`)
+
+1. Open **ChatGPT → Settings → Apps & Connectors / Advanced settings** and enable **Developer mode**.
+2. Go to **Apps / Connectors → Create** (or **Add custom MCP server**).
+3. Enter **Name** (`Products API`), **Description**, **MCP Server URL** (`https://<your-tunnel-url>/mcp`), and select **No authentication** (supports `list_products` and `get_product`).
+4. Click **Create** and select the connector from the chat composer `+` menu.
 
 ---
 

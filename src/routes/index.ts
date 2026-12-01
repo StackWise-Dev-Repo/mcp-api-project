@@ -8,6 +8,15 @@ apiRouter.get("/health", (_req, res) => {
   res.status(200).json({ status: "ok", timestamp: new Date().toISOString() });
 });
 
+apiRouter.get("/", (_req, res) => {
+  res
+    .status(200)
+    .json({
+      status: "ok",
+      routes: "work with [/auth, /products] to get some data",
+    });
+});
+
 apiRouter.use("/auth", authRouter);
 apiRouter.use("/products", productRouter);
 
